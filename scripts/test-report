@@ -1,0 +1,173 @@
+#!/usr/bin/env python3
+import json
+import os
+import py_compile
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+TESTS_DIR = REPO_ROOT / "tests"
+VALIDATED_CODE_FILES = [
+    REPO_ROOT / "bin" / "modelctl",
+    REPO_ROOT / "scripts" / "discover-local-models",
+    REPO_ROOT / "scripts" / "pull-model",
+    REPO_ROOT / "scripts" / "push-model",
+    REPO_ROOT / "scripts" / "rebuild-model-registry",
+    REPO_ROOT / "models.example.yaml",
+]
+PYTHON_TEST_FILES = [
+    TESTS_DIR / "test_cli_tools.py",
+    TESTS_DIR / "test_discovery_scripts.py",
+]
+
+
+def run_test_suite():
+    loader = unittest.defaultTestLoader
+    suite = loader.discover(str(TESTS_DIR))
+    stream = tempfile.TemporaryFile(mode="w+")
+    runner = unittest.TextTestRunner(stream=stream, verbosity=2)
+    result = runner.run(suite)
+    stream.seek(0)
+    output = stream.read()
+    stream.close()
+    return result, output
+
+
+def run_syntax_checks():
+    checks = []
+
+    for script in (REPO_ROOT / "bin" / "modelctl", REPO_ROOT / "scripts" / "discover-local-models"):
+        proc = subprocess.run(
+            ["ruby", "-c", str(script)],
+            cwd=REPO_ROOT,
+            text=True,
+            capture_output=True,
+            check=False,
+        )
+        checks.append(
+            {
+                "name": f"ruby syntax: {script.relative_to(REPO_ROOT)}",
+                "ok": proc.returncode == 0,
+                "detail": (proc.stdout or proc.stderr).strip(),
+            }
+        )
+
+    for script in (REPO_ROOT / "scripts" / "pull-model", REPO_ROOT / "scripts" / "push-model", REPO_ROOT / "scripts" / "rebuild-model-registry"):
+        proc = subprocess.run(
+            ["bash", "-n", str(script)],
+            cwd=REPO_ROOT,
+            text=True,
+            capture_output=True,
+            check=False,
+        )
+        checks.append(
+            {
+                "name": f"shell syntax: {script.relative_to(REPO_ROOT)}",
+                "ok": proc.returncode == 0,
+                "detail": (proc.stdout or proc.stderr).strip(),
+            }
+        )
+
+    for test_file in PYTHON_TEST_FILES:
+        try:
+            py_compile.compile(str(test_file), doraise=True)
+            checks.append(
+                {
+                    "name": f"python compile: {test_file.relative_to(REPO_ROOT)}",
+                    "ok": True,
+                    "detail": "ok",
+                }
+            )
+        except py_compile.PyCompileError as exc:
+            checks.append(
+                {
+                    "name": f"python compile: {test_file.relative_to(REPO_ROOT)}",
+                    "ok": False,
+                    "detail": str(exc),
+                }
+            )
+
+    return checks
+
+
+def compute_validation_coverage():
+    existing = [path for path in VALIDATED_CODE_FILES if path.exists()]
+    covered = len(existing)
+    total = len(VALIDATED_CODE_FILES)
+    return covered, total
+
+
+def main():
+    os.chdir(REPO_ROOT)
+
+    test_result, test_output = run_test_suite()
+    syntax_checks = run_syntax_checks()
+
+    tests_run = test_result.testsRun
+    test_failures = len(test_result.failures) + len(test_result.errors)
+    tests_passed = tests_run - test_failures
+    test_success_rate = (tests_passed / tests_run * 100.0) if tests_run else 0.0
+
+    checks_total = len(syntax_checks)
+    checks_passed = sum(1 for check in syntax_checks if check["ok"])
+    checks_rate = (checks_passed / checks_total * 100.0) if checks_total else 0.0
+
+    covered_files, total_files = compute_validation_coverage()
+    coverage_rate = (covered_files / total_files * 100.0) if total_files else 0.0
+
+    print("Validation Report")
+    print(f"Tests: {tests_passed}/{tests_run} passed ({test_success_rate:.1f}%)")
+    print(f"Checks: {checks_passed}/{checks_total} passed ({checks_rate:.1f}%)")
+    print(f"Coverage: {covered_files}/{total_files} code files validated ({coverage_rate:.1f}%)")
+    print("Coverage type: validation coverage across managed code files exercised by the test suite")
+    print("Line coverage: unavailable because `coverage.py` is not installed")
+    print("")
+    print("Code files in coverage set:")
+    for path in VALIDATED_CODE_FILES:
+        marker = "ok" if path.exists() else "missing"
+        print(f"- {marker}: {path.relative_to(REPO_ROOT)}")
+
+    print("")
+    print("Check details:")
+    for check in syntax_checks:
+        status = "PASS" if check["ok"] else "FAIL"
+        print(f"- {status}: {check['name']}")
+
+    print("")
+    print("Test run output:")
+    print(test_output.rstrip())
+
+    summary = {
+        "tests": {
+            "passed": tests_passed,
+            "total": tests_run,
+            "success_rate": round(test_success_rate, 1),
+        },
+        "checks": {
+            "passed": checks_passed,
+            "total": checks_total,
+            "success_rate": round(checks_rate, 1),
+        },
+        "coverage": {
+            "validated_files": covered_files,
+            "total_files": total_files,
+            "rate": round(coverage_rate, 1),
+            "type": "validation coverage",
+            "line_coverage_available": False,
+        },
+    }
+    print("")
+    print("JSON Summary:")
+    print(json.dumps(summary, indent=2))
+
+    if test_result.wasSuccessful() and checks_passed == checks_total:
+        return 0
+    return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

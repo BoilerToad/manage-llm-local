@@ -1,0 +1,44 @@
+schema_version: 1
+
+storage:
+  local_root: ./local-models
+  archive_root: /path/to/external-archive/llm-model-archive
+  manifests_root: ./manifests
+
+defaults:
+  verification: sha256
+  copy_mode: copy
+
+models:
+  - id: example-model
+    family: example-family
+    display_name: Example Model
+    versions:
+      - id: example-version-2026-04-27
+        created_at: "2026-04-27T00:00:00Z"
+        source:
+          workflow: huggingface
+          repo: org/example-model
+          revision: main
+        tags:
+          - baseline
+        artifacts:
+          - artifact_id: sha256:replace-with-real-hash
+            role: inference
+
+artifacts:
+  - id: sha256:replace-with-real-hash
+    format: gguf
+    artifact_type: file
+    filename: example-model-Q4_K_M.gguf
+    sha256: replace-with-real-sha256
+    size_bytes: 0
+    quantization: Q4_K_M
+    recorded_at: "2026-04-27T00:00:00Z"
+    source:
+      workflow: huggingface
+      repo: org/example-model
+      revision: main
+    locations:
+      - storage: archive
+        path: example-model/example-version-2026-04-27/gguf/example-model-Q4_K_M.gguf

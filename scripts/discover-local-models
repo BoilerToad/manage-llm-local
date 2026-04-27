@@ -1,0 +1,365 @@
+#!/usr/bin/env ruby
+# frozen_string_literal: true
+
+require "json"
+require "yaml"
+require "digest"
+require "pathname"
+require "time"
+
+class ArtifactInspector
+  def self.file(path)
+    {
+      "artifact_type" => "file",
+      "sha256" => Digest::SHA256.file(path).hexdigest,
+      "size_bytes" => File.size(path),
+      "file_count" => 1,
+      "filename" => File.basename(path)
+    }
+  end
+
+  def self.directory(path)
+    entries = []
+    total_size = 0
+
+    Dir.glob(File.join(path, "**", "*"), File::FNM_DOTMATCH).sort.each do |entry|
+      next if [".", ".."].include?(File.basename(entry))
+      next if File.directory?(entry)
+
+      relative = Pathname.new(entry).relative_path_from(Pathname.new(path)).to_s
+      digest = Digest::SHA256.file(entry).hexdigest
+      size = File.size(entry)
+      total_size += size
+      entries << "#{relative}\t#{size}\t#{digest}"
+    end
+
+    {
+      "artifact_type" => "directory",
+      "sha256" => Digest::SHA256.hexdigest(entries.join("\n")),
+      "size_bytes" => total_size,
+      "file_count" => entries.length,
+      "filename" => File.basename(path)
+    }
+  end
+end
+
+class RegistryGenerator
+  DEFAULT_OLLAMA_ROOT = File.expand_path("~/.ollama/models")
+  DEFAULT_HF_ROOT = File.expand_path("~/.cache/huggingface/hub")
+
+  def initialize(project_root, output_path, ollama_root: DEFAULT_OLLAMA_ROOT, hf_root: DEFAULT_HF_ROOT)
+    @project_root = project_root
+    @output_path = output_path
+    @existing = File.exist?(output_path) ? (YAML.load_file(output_path) || {}) : {}
+    @ollama_root = File.expand_path(ollama_root)
+    @hf_root = File.expand_path(hf_root)
+    @models = {}
+    @artifacts = {}
+  end
+
+  def run
+    discover_ollama
+    discover_huggingface
+    registry = build_registry
+    File.write(@output_path, YAML.dump(registry))
+    puts "wrote #{@output_path} with #{registry.fetch("models").length} models and #{registry.fetch("artifacts").length} artifacts"
+  end
+
+  private
+
+  def build_registry
+    {
+      "schema_version" => (@existing["schema_version"] || 1),
+      "generated_at" => Time.now.utc.iso8601,
+      "discovery" => {
+        "ollama_root" => @ollama_root,
+        "huggingface_root" => @hf_root
+      },
+      "storage" => merged_storage,
+      "defaults" => merged_defaults,
+      "models" => @models.values.sort_by { |entry| entry["id"] },
+      "artifacts" => @artifacts.values.sort_by { |entry| [entry["format"].to_s, entry["id"]] }
+    }
+  end
+
+  def merged_storage
+    {
+      "local_root" => File.join(@project_root, "local-models"),
+      "archive_root" => ENV.fetch("MODEL_ARCHIVE_ROOT", File.join(@project_root, "archives")),
+      "manifests_root" => File.join(@project_root, "manifests")
+    }.merge(@existing["storage"] || {})
+  end
+
+  def merged_defaults
+    {
+      "verification" => "sha256",
+      "copy_mode" => "copy"
+    }.merge(@existing["defaults"] || {})
+  end
+
+  def discover_ollama
+    manifests_root = File.join(@ollama_root, "manifests")
+    return unless Dir.exist?(manifests_root)
+
+    Dir.glob(File.join(manifests_root, "**", "*")).sort.each do |path|
+      next unless File.file?(path)
+      next if File.basename(path).start_with?(".")
+
+      relative = Pathname.new(path).relative_path_from(Pathname.new(manifests_root)).to_s
+      parts = relative.split("/")
+      next if parts.length < 4
+
+      registry = parts[0]
+      namespace = parts[1]
+      tag = parts[-1]
+      model_name = parts[2..-2].join("/")
+      manifest = JSON.parse(File.read(path))
+      layers = Array(manifest["layers"])
+      model_layer = layers.find { |layer| layer["mediaType"] == "application/vnd.ollama.image.model" }
+      artifact_hash = digest_without_prefix(model_layer&.fetch("digest", nil)) || Digest::SHA256.file(path).hexdigest
+      model_id = namespace == "library" ? slug(model_name) : slug("#{namespace}-#{model_name}")
+      version_id = slug("ollama-#{tag}-#{artifact_hash[0, 12]}")
+      source_repo = "#{namespace}/#{model_name}:#{tag}"
+
+      ensure_model(model_id, display_name: model_name, family: slug(model_name)).tap do |model|
+        version = ensure_version(
+          model,
+          version_id,
+          created_at: file_timestamp(path),
+          source: {
+            "workflow" => "ollama",
+            "repo" => source_repo,
+            "revision" => tag
+          },
+          tags: ["ollama", tag]
+        )
+
+        artifact = ensure_artifact(
+          artifact_hash,
+          {
+            "format" => "ollama",
+            "artifact_type" => "ollama-manifest",
+            "filename" => File.basename(path),
+            "sha256" => artifact_hash,
+            "size_bytes" => model_layer&.fetch("size", 0) || 0,
+            "file_count" => 1,
+            "recorded_at" => file_timestamp(path),
+            "source" => {
+              "workflow" => "ollama",
+              "repo" => source_repo,
+              "revision" => tag
+            },
+            "metadata" => {
+              "registry" => registry,
+              "namespace" => namespace,
+              "manifest_sha256" => Digest::SHA256.file(path).hexdigest,
+              "config_digest" => manifest.dig("config", "digest"),
+              "layer_digests" => layers.map { |layer| layer["digest"] }.compact
+            }
+          }
+        )
+
+        add_location(
+          artifact,
+          "ollama",
+          relative
+        )
+
+        add_artifact_ref(version, artifact["id"], "ollama")
+      end
+    end
+  end
+
+  def discover_huggingface
+    return unless Dir.exist?(@hf_root)
+
+    Dir.glob(File.join(@hf_root, "models--*")).sort.each do |repo_root|
+      next unless File.directory?(repo_root)
+
+      repo_id = repo_root_to_repo_id(repo_root)
+      model_id = slug(repo_id)
+      snapshots_root = File.join(repo_root, "snapshots")
+      refs_root = File.join(repo_root, "refs")
+      ref_map = load_hf_refs(refs_root)
+      next unless Dir.exist?(snapshots_root)
+
+      ensure_model(model_id, display_name: repo_id.split("/").last, family: slug(repo_id.split("/").last)).tap do |model|
+        Dir.glob(File.join(snapshots_root, "*")).sort.each do |snapshot_path|
+          next unless File.directory?(snapshot_path)
+
+          snapshot_id = File.basename(snapshot_path)
+          revision = ref_map[snapshot_id] || "snapshot"
+          version = ensure_version(
+            model,
+            slug("hf-#{revision}-#{snapshot_id[0, 12]}"),
+            created_at: file_timestamp(snapshot_path),
+            source: {
+              "workflow" => "huggingface",
+              "repo" => repo_id,
+              "revision" => snapshot_id
+            },
+            tags: ["huggingface", revision]
+          )
+
+          gguf_files = Dir.glob(File.join(snapshot_path, "**", "*.gguf")).sort.select { |file| File.file?(file) }
+          if gguf_files.any?
+            gguf_files.each do |gguf_path|
+              info = ArtifactInspector.file(gguf_path)
+              artifact = ensure_artifact(
+                info["sha256"],
+                {
+                  "format" => "gguf",
+                  "artifact_type" => "file",
+                  "filename" => info["filename"],
+                  "sha256" => info["sha256"],
+                  "size_bytes" => info["size_bytes"],
+                  "file_count" => 1,
+                  "quantization" => infer_quantization(info["filename"]),
+                  "recorded_at" => file_timestamp(gguf_path),
+                  "source" => {
+                    "workflow" => "huggingface",
+                    "repo" => repo_id,
+                    "revision" => snapshot_id
+                  }
+                }
+              )
+
+              add_location(
+                artifact,
+                "huggingface",
+                Pathname.new(gguf_path).relative_path_from(Pathname.new(@hf_root)).to_s
+              )
+
+              add_artifact_ref(version, artifact["id"], "inference")
+            end
+          else
+            info = ArtifactInspector.directory(snapshot_path)
+            artifact = ensure_artifact(
+              info["sha256"],
+              {
+                "format" => "huggingface",
+                "artifact_type" => "directory",
+                "filename" => info["filename"],
+                "sha256" => info["sha256"],
+                "size_bytes" => info["size_bytes"],
+                "file_count" => info["file_count"],
+                "recorded_at" => file_timestamp(snapshot_path),
+                "source" => {
+                  "workflow" => "huggingface",
+                  "repo" => repo_id,
+                  "revision" => snapshot_id
+                }
+              }
+            )
+
+            add_location(
+              artifact,
+              "huggingface",
+              Pathname.new(snapshot_path).relative_path_from(Pathname.new(@hf_root)).to_s
+            )
+
+            add_artifact_ref(version, artifact["id"], "snapshot")
+          end
+        end
+      end
+    end
+  end
+
+  def ensure_model(model_id, display_name:, family:)
+    @models[model_id] ||= {
+      "id" => model_id,
+      "family" => family,
+      "display_name" => display_name,
+      "versions" => []
+    }
+  end
+
+  def ensure_version(model, version_id, created_at:, source:, tags:)
+    existing = model["versions"].find { |entry| entry["id"] == version_id }
+    return existing if existing
+
+    version = {
+      "id" => version_id,
+      "created_at" => created_at,
+      "source" => source,
+      "tags" => tags.uniq,
+      "artifacts" => []
+    }
+    model["versions"] << version
+    model["versions"].sort_by! { |entry| entry["id"] }
+    version
+  end
+
+  def ensure_artifact(sha256, attributes)
+    artifact_id = "sha256:#{sha256}"
+    @artifacts[artifact_id] ||= attributes.merge(
+      "id" => artifact_id,
+      "locations" => []
+    )
+  end
+
+  def add_artifact_ref(version, artifact_id, role)
+    return if version["artifacts"].any? { |entry| entry["artifact_id"] == artifact_id }
+
+    version["artifacts"] << {
+      "artifact_id" => artifact_id,
+      "role" => role
+    }
+  end
+
+  def add_location(artifact, storage, relative_path)
+    existing = artifact["locations"].find { |entry| entry["storage"] == storage && entry["path"] == relative_path }
+    return existing if existing
+
+    artifact["locations"] << {
+      "storage" => storage,
+      "path" => relative_path
+    }
+  end
+
+  def repo_root_to_repo_id(path)
+    basename = File.basename(path)
+    basename.delete_prefix("models--").split("--").join("/")
+  end
+
+  def load_hf_refs(refs_root)
+    return {} unless Dir.exist?(refs_root)
+
+    ref_map = {}
+    Dir.glob(File.join(refs_root, "**", "*")).sort.each do |path|
+      next unless File.file?(path)
+
+      ref_name = Pathname.new(path).relative_path_from(Pathname.new(refs_root)).to_s
+      snapshot_id = File.read(path).strip
+      next if snapshot_id.empty?
+
+      ref_map[snapshot_id] = ref_name
+    end
+    ref_map
+  end
+
+  def digest_without_prefix(value)
+    return nil if value.nil?
+
+    value.sub(/\Asha256:/, "")
+  end
+
+  def infer_quantization(filename)
+    match = filename.match(/(Q[0-9A-Z_]+|IQ[0-9A-Z_]+|F16|BF16|FP16|FP32)/i)
+    match&.[](1)
+  end
+
+  def file_timestamp(path)
+    File.mtime(path).utc.iso8601
+  end
+
+  def slug(value)
+    value.downcase.gsub(/[^a-z0-9]+/, "-").gsub(/\A-+|-+\z/, "")
+  end
+end
+
+project_root = File.expand_path("..", __dir__)
+output_path = File.expand_path(ENV.fetch("MODEL_DISCOVERY_OUTPUT_PATH", File.join(project_root, "models.local.yaml")))
+ollama_root = File.expand_path(ENV.fetch("OLLAMA_MODELS_ROOT", RegistryGenerator::DEFAULT_OLLAMA_ROOT))
+hf_root = File.expand_path(ENV.fetch("HUGGINGFACE_HUB_ROOT", RegistryGenerator::DEFAULT_HF_ROOT))
+RegistryGenerator.new(project_root, output_path, ollama_root: ollama_root, hf_root: hf_root).run

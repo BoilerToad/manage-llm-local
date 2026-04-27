@@ -1,0 +1,14 @@
+__pycache__/
+*.pyc
+
+# Local machine state and generated registries
+models.local.yaml
+models.yaml
+
+# Local model storage and generated working data
+local-models/
+archives/
+manifests/
+
+# macOS metadata
+.DS_Store

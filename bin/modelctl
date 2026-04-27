@@ -1,0 +1,349 @@
+#!/usr/bin/env ruby
+# frozen_string_literal: true
+
+require "yaml"
+require "digest"
+require "fileutils"
+require "time"
+require "pathname"
+
+class ModelRegistry
+  attr_reader :registry_path, :data
+
+  def initialize(registry_path)
+    @registry_path = registry_path
+    @data = File.exist?(registry_path) ? YAML.load_file(registry_path) : default_registry
+    @data["models"] ||= []
+    @data["artifacts"] ||= []
+    @data["storage"] ||= {}
+  end
+
+  def save!
+    File.write(registry_path, YAML.dump(data))
+  end
+
+  def local_root
+    expand_root(data.dig("storage", "local_root"))
+  end
+
+  def archive_root
+    expand_root(data.dig("storage", "archive_root"))
+  end
+
+  def manifests_root
+    expand_root(data.dig("storage", "manifests_root"))
+  end
+
+  def model(model_id)
+    data["models"].find { |entry| entry["id"] == model_id }
+  end
+
+  def version(model_id, version_id)
+    model(model_id)&.fetch("versions", [])&.find { |entry| entry["id"] == version_id }
+  end
+
+  def artifact(artifact_id)
+    data["artifacts"].find { |entry| entry["id"] == artifact_id }
+  end
+
+  def artifact_by_hash(sha256)
+    data["artifacts"].find { |entry| entry["sha256"] == sha256 }
+  end
+
+  def ensure_model!(model_id)
+    model(model_id) || raise("Model '#{model_id}' not found in #{registry_path}")
+  end
+
+  def ensure_version!(model_id, version_id)
+    version(model_id, version_id) || raise("Version '#{version_id}' not found for model '#{model_id}'")
+  end
+
+  private
+
+  def default_registry
+    {
+      "schema_version" => 1,
+      "storage" => {},
+      "defaults" => {},
+      "models" => [],
+      "artifacts" => []
+    }
+  end
+
+  def expand_root(path)
+    raise "Missing storage root in #{registry_path}" if path.nil? || path.empty?
+
+    File.expand_path(path)
+  end
+end
+
+class ArtifactInspector
+  def self.inspect(path)
+    absolute = File.expand_path(path)
+    raise "Path not found: #{absolute}" unless File.exist?(absolute)
+
+    File.directory?(absolute) ? inspect_directory(absolute) : inspect_file(absolute)
+  end
+
+  def self.inspect_file(path)
+    {
+      "artifact_type" => "file",
+      "sha256" => Digest::SHA256.file(path).hexdigest,
+      "size_bytes" => File.size(path),
+      "file_count" => 1,
+      "filename" => File.basename(path)
+    }
+  end
+
+  def self.inspect_directory(path)
+    entries = []
+    total_size = 0
+
+    Dir.glob(File.join(path, "**", "*"), File::FNM_DOTMATCH).sort.each do |entry|
+      next if [".", ".."].include?(File.basename(entry))
+      next if File.directory?(entry)
+
+      relative = Pathname.new(entry).relative_path_from(Pathname.new(path)).to_s
+      digest = Digest::SHA256.file(entry).hexdigest
+      size = File.size(entry)
+      total_size += size
+      entries << "#{relative}\t#{size}\t#{digest}"
+    end
+
+    {
+      "artifact_type" => "directory",
+      "sha256" => Digest::SHA256.hexdigest(entries.join("\n")),
+      "size_bytes" => total_size,
+      "file_count" => entries.length,
+      "filename" => File.basename(path)
+    }
+  end
+end
+
+class ModelCtl
+  def initialize(argv)
+    @argv = argv.dup
+    @project_root = File.expand_path("..", __dir__)
+    registry_path = ENV["MODEL_REGISTRY_PATH"] || File.join(@project_root, "models.local.yaml")
+    @registry = ModelRegistry.new(File.expand_path(registry_path))
+  end
+
+  def run
+    command = @argv.shift
+    case command
+    when "list" then list
+    when "hash" then hash_path
+    when "register" then register
+    when "pull" then transfer(:archive, :local)
+    when "push" then transfer(:local, :archive)
+    when "help", nil then help
+    else
+      raise "Unknown command '#{command}'. Run `bin/modelctl help`."
+    end
+  rescue StandardError => e
+    warn "error: #{e.message}"
+    exit 1
+  end
+
+  private
+
+  def help
+    puts <<~TEXT
+      Usage:
+        bin/modelctl list
+        bin/modelctl hash PATH
+        bin/modelctl register MODEL_ID VERSION_ID FORMAT PATH [--storage local|archive] [--quantization VALUE] [--source-workflow VALUE] [--source-repo VALUE] [--source-revision VALUE]
+        bin/modelctl pull MODEL_ID VERSION_ID FORMAT
+        bin/modelctl push MODEL_ID VERSION_ID FORMAT
+    TEXT
+  end
+
+  def list
+    @registry.data.fetch("models", []).each do |model|
+      puts "#{model["id"]} - #{model["display_name"] || model["id"]}"
+      model.fetch("versions", []).each do |version|
+        formats = version.fetch("artifacts", []).map do |ref|
+          artifact = @registry.artifact(ref["artifact_id"])
+          artifact ? artifact["format"] : "missing"
+        end
+        puts "  #{version["id"]}: #{formats.join(", ")}"
+      end
+    end
+  end
+
+  def hash_path
+    path = required_arg("PATH")
+    info = ArtifactInspector.inspect(path)
+    puts YAML.dump(info)
+  end
+
+  def register
+    model_id = required_arg("MODEL_ID")
+    version_id = required_arg("VERSION_ID")
+    format = required_arg("FORMAT")
+    path = required_arg("PATH")
+    options = parse_options(@argv)
+
+    model = @registry.ensure_model!(model_id)
+    version = @registry.ensure_version!(model_id, version_id)
+    info = ArtifactInspector.inspect(path)
+    artifact_id = "sha256:#{info["sha256"]}"
+
+    artifact = @registry.artifact_by_hash(info["sha256"])
+    unless artifact
+      artifact = {
+        "id" => artifact_id,
+        "format" => format,
+        "artifact_type" => info["artifact_type"],
+        "filename" => info["filename"],
+        "sha256" => info["sha256"],
+        "size_bytes" => info["size_bytes"],
+        "file_count" => info["file_count"],
+        "recorded_at" => Time.now.utc.iso8601,
+        "locations" => []
+      }
+      artifact["quantization"] = options["quantization"] if options["quantization"]
+      artifact["source"] = build_source_hash(options)
+      @registry.data["artifacts"] << artifact
+    end
+
+    if options["storage"]
+      add_location!(artifact, options["storage"], path, model_id, version_id, format)
+    end
+
+    version["artifacts"] ||= []
+    unless version["artifacts"].any? { |entry| entry["artifact_id"] == artifact["id"] }
+      version["artifacts"] << { "artifact_id" => artifact["id"], "role" => infer_role(format) }
+    end
+
+    @registry.save!
+    puts "registered #{artifact["id"]} for #{model["id"]}/#{version["id"]} (#{format})"
+  end
+
+  def transfer(from_storage, to_storage)
+    model_id = required_arg("MODEL_ID")
+    version_id = required_arg("VERSION_ID")
+    format = required_arg("FORMAT")
+
+    version = @registry.ensure_version!(model_id, version_id)
+    artifact = artifact_for(version, format)
+    source_location = artifact.fetch("locations", []).find { |entry| entry["storage"] == from_storage.to_s }
+    raise "No #{from_storage} location recorded for #{artifact["id"]}" unless source_location
+
+    source_root = storage_root(from_storage)
+    target_root = storage_root(to_storage)
+    source_path = File.join(source_root, source_location["path"])
+    target_relative = preferred_relative_path(artifact, model_id, version_id, format, to_storage)
+    target_path = File.join(target_root, target_relative)
+
+    ensure_parent_dir(target_path, artifact["artifact_type"])
+    copy_path(source_path, target_path)
+
+    copied = ArtifactInspector.inspect(target_path)
+    raise "Verification failed for #{target_path}" unless copied["sha256"] == artifact["sha256"]
+
+    add_location!(artifact, to_storage.to_s, target_path, model_id, version_id, format)
+    @registry.save!
+    puts "#{to_storage} copy ready at #{target_path}"
+  end
+
+  def artifact_for(version, format)
+    ref = version.fetch("artifacts", []).find do |entry|
+      artifact = @registry.artifact(entry["artifact_id"])
+      artifact && artifact["format"] == format
+    end
+    raise "No artifact with format '#{format}' found in version '#{version["id"]}'" unless ref
+
+    @registry.artifact(ref["artifact_id"])
+  end
+
+  def preferred_relative_path(artifact, model_id, version_id, format, target_storage)
+    existing = artifact.fetch("locations", []).find { |entry| entry["storage"] == target_storage.to_s }
+    return existing["path"] if existing
+
+    File.join(model_id, version_id, format, artifact["filename"])
+  end
+
+  def add_location!(artifact, storage, original_path, model_id, version_id, format)
+    root = storage_root(storage.to_sym)
+    absolute = File.expand_path(original_path)
+    relative =
+      if absolute.start_with?(root)
+        Pathname.new(absolute).relative_path_from(Pathname.new(root)).to_s
+      else
+        File.join(model_id, version_id, format, artifact["filename"])
+      end
+
+    artifact["locations"] ||= []
+    current = artifact["locations"].find { |entry| entry["storage"] == storage.to_s }
+    if current
+      current["path"] = relative
+    else
+      artifact["locations"] << { "storage" => storage.to_s, "path" => relative }
+    end
+  end
+
+  def copy_path(source, target)
+    raise "Source path not found: #{source}" unless File.exist?(source)
+
+    FileUtils.rm_rf(target) if File.exist?(target)
+    if File.directory?(source)
+      FileUtils.mkdir_p(target)
+      FileUtils.cp_r(Dir.glob(File.join(source, "*"), File::FNM_DOTMATCH).reject { |p| [".", ".."].include?(File.basename(p)) }, target, preserve: true)
+    else
+      FileUtils.cp(source, target, preserve: true)
+    end
+  end
+
+  def ensure_parent_dir(target, artifact_type)
+    parent = artifact_type == "directory" ? File.dirname(target) : File.dirname(target)
+    FileUtils.mkdir_p(parent)
+  end
+
+  def storage_root(storage)
+    case storage
+    when :local then @registry.local_root
+    when :archive then @registry.archive_root
+    else
+      raise "Unsupported storage '#{storage}'"
+    end
+  end
+
+  def build_source_hash(options)
+    source = {}
+    source["workflow"] = options["source-workflow"] if options["source-workflow"]
+    source["repo"] = options["source-repo"] if options["source-repo"]
+    source["revision"] = options["source-revision"] if options["source-revision"]
+    source.empty? ? nil : source
+  end
+
+  def infer_role(format)
+    case format
+    when "gguf" then "inference"
+    when "ollama" then "ollama"
+    when "huggingface" then "snapshot"
+    else
+      "artifact"
+    end
+  end
+
+  def parse_options(args)
+    options = {}
+    until args.empty?
+      key = args.shift
+      raise "Unexpected argument '#{key}'" unless key.start_with?("--")
+
+      value = args.shift
+      raise "Missing value for #{key}" if value.nil?
+
+      options[key.delete_prefix("--")] = value
+    end
+    options
+  end
+
+  def required_arg(name)
+    @argv.shift || raise("Missing #{name}")
+  end
+end
+
+ModelCtl.new(ARGV).run
